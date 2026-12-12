@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Botón de pánico familiar</title>
+<style>
+body{margin:0;padding:16px;font:18px system-ui,sans-serif;text-align:center;background:#111a22;color:#fff}
+button,.b{font:inherit;display:inline-block;border:0;border-radius:12px;padding:14px 18px;margin:6px;background:#2d3e4f;color:#fff;text-decoration:none}
+#sos{display:block;width:260px;height:260px;border-radius:50%;margin:20px auto;background:#d50000;font-size:52px;font-weight:800}
+#msg{font-weight:700;min-height:1.4em;color:#ffd54f}
+#alarm{background:#a00000;padding:16px;border-radius:16px}
+[hidden]{display:none!important}
+</style></head><body>
+<h2>Botón de pánico</h2><p id="net">Conectando…</p><p id="msg" role="alert"></p>
+<div id="pick"><p>¿Quién usa este celular?</p><button data-r="s">Voy en el carro</button><button data-r="f">Soy familiar</button></div>
+<div id="s" hidden><button id="prep">Preparar (permitir micrófono y ubicación)</button><button id="sos">SOS</button><button id="stop" hidden>Estoy bien, cancelar</button></div>
+<div id="f" hidden><button id="arm">Activar guardia</button>
+<div id="alarm" hidden><h1>¡EMERGENCIA!</h1><p id="when"></p><a class="b" id="map" target="_blank" rel="noopener">Ver ubicación</a><br><audio id="au" controls autoplay playsinline></audio><br><button id="mute">Silenciar sirena y escuchar</button><button id="retry">Reintentar audio</button></div>
+<p>Para avisos con la pantalla apagada, instala la app <b>ntfy</b> y suscríbete a:<br><b id="topic"></b></p></div>
+<p><a class="b" href="tel:911">Llamar al 911</a></p>
+<p><button id="share">Copiar enlace para la familia</button><button id="role">Cambiar rol</button></p>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+// 1) PEGA AQUÍ tu configuración de Firebase (debe incluir databaseURL)
+const firebaseConfig = {
+  apiKey: "PEGA",
+  authDomain: "PEGA",
+  databaseURL: "PEGA",
+  projectId: "PEGA",
+  appId: "PEGA"
+};
+// 2) Opcional: servidor TURN para que el audio conecte con datos móviles
+const TURN = []; // [{urls:'turn:...',username:'...',credential:'...'}]
+
+const $=i=>document.getElementById(i), say=t=>$('msg').textContent=t;
+const rid=n=>[...crypto.getRandomValues(new Uint8Array(n))].map(b=>b.toString(16).padStart(2,'0')).join('');
+const fromLink=new URLSearchParams(location.hash.slice(1)).get('f');
+const code=fromLink||localStorage.code||rid(12); localStorage.code=code;
+const topic='sos-'+code; $('topic').textContent=topic;
+const link=location.origin+location.pathname+'#f='+code;
+let db,base,role=localStorage.role||'',mic,session=localStorage.session||'',watch,wake,peers={},alerta,pc,joined,ctx,osc,timer,muted;
+
+function setRole(r){role=localStorage.role=r;$('pick').hidden=!!r;$('s').hidden=r!=='s';$('f').hidden=r!=='f';render()}
+document.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>setRole(b.dataset.r));
+$('role').onclick=()=>{if(session)return say('Primero cancela la alerta.');setRole('')};
+$('share').onclick=()=>navigator.clipboard.writeText(link).then(()=>say('Enlace copiado. Envíalo solo a tu familia.'),()=>prompt('Copia este enlace',link));
+const push=(title,text,priority)=>fetch(`https://ntfy.sh/${topic}?title=${encodeURIComponent(title)}&priority=${priority}&click=${encodeURIComponent(link)}`,{method:'POST',body:text}).then(r=>{if(!r.ok)throw 0});
+const newPC=()=>new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'},...TURN]});
+
+/* Carro */
+async function prepare(){
+  try{mic=mic||await navigator.mediaDevices.getUserMedia({audio:true})}catch(e){say('Sin micrófono: la alerta saldrá sin audio.')}
+  navigator.geolocation.getCurrentPosition(()=>{},()=>say('Activa el permiso de ubicación.'));
+  try{wake=await navigator.wakeLock.request('screen')}catch(e){}
+  if(mic){$('prep').textContent='Listo: micrófono permitido'}
+}
+function sos(){
+  if(role!=='s'||session)return;
+  if(!base)return say('NO SE ENVIÓ: falta configurar Firebase. Llama al 911.');
+  session=localStorage.session=rid(8);
+  say('Enviando…');
+  const t=setTimeout(()=>say('TODAVÍA NO SE ENVIÓ. Sin conexión: llama al 911.'),5000);
+  base.child('alert').set({id:session,active:true,ts:Date.now()}).then(()=>{clearTimeout(t);say('Alerta enviada a la app web.')},()=>{clearTimeout(t);say('NO SE ENVIÓ. Revisa las reglas. Llama al 911.')});
+  push('EMERGENCIA','Pulsaron el botón de pánico. Abre para ver ubicación y audio.','urgent').catch(()=>say('Falló el aviso de ntfy. Llama al 911.'));
+  live();
+}
+async function live(){
+  $('stop').hidden=false;const id=session;
+  watch=navigator.geolocation.watchPosition(p=>session===id&&base.child('alert').update({lat:p.coords.latitude,lng:p.coords.longitude}),()=>{},{enableHighAccuracy:true});
+  await prepare();
+  if(!mic||session!==id)return;
+  base.child('rtc/'+id).on('child_added',async snap=>{
+    const ref=snap.ref,p=peers[snap.key]=newPC(),queue=[];
+    mic.getTracks().forEach(t=>p.addTrack(t,mic));
+    p.onicecandidate=e=>e.candidate&&ref.child('a').push(e.candidate.toJSON());
+    await p.setLocalDescription(await p.createOffer());
+    await ref.child('offer').set(p.localDescription.toJSON());
+    ref.child('answer').on('value',async a=>{
+      if(!a.val()||p.remoteDescription)return;
+      await p.setRemoteDescription(a.val());
+      ref.child('b').on('child_added',c=>p.addIceCandidate(c.val()).catch(()=>{}));
+    });
+  });
+}
+$('prep').onclick=prepare;$('sos').onclick=sos;
+addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.repeat&&e.target.tagName!=='BUTTON')sos();else if(e.key==='Enter'&&e.target.id==='sos')sos()});
+$('stop').onclick=()=>{
+  if(!base)return;const id=session;session='';localStorage.removeItem('session');
+  navigator.geolocation.clearWatch(watch);base.child('rtc/'+id).off();
+  Object.values(peers).forEach(p=>p.close());peers={};
+  mic&&mic.getTracks().forEach(t=>t.stop());mic=null;$('stop').hidden=true;$('prep').textContent='Preparar (permitir micrófono y ubicación)';
+  base.child('alert').set({id,active:false,ts:Date.now()}).then(()=>say('Alerta cancelada.'));
+  push('Estoy bien','La alerta fue cancelada.','default').catch(()=>{});
+};
+document.addEventListener('visibilitychange',async()=>{if(!document.hidden&&role==='s')try{wake=await navigator.wakeLock.request('screen')}catch(e){}});
+
+/* Familiar */
+function siren(on){
+  if(on&&ctx&&!osc){osc=ctx.createOscillator();osc.type='square';osc.connect(ctx.destination);osc.start();let h=0;
+    timer=setInterval(()=>{osc.frequency.value=(h^=1)?1000:650;navigator.vibrate&&navigator.vibrate(300)},400)}
+  if(!on&&osc){clearInterval(timer);osc.stop();osc=null}
+}
+function leave(){if(joined){joined.off();joined.child('answer').off();joined.child('offer').off();joined.child('a').off();joined.remove();joined=null}pc&&pc.close();pc=null;$('au').srcObject=null}
+function join(){
+  leave();const ref=joined=base.child('rtc/'+alerta.id).push();const p=pc=newPC();
+  p.ontrack=e=>{$('au').srcObject=e.streams[0];$('au').play().catch(()=>say('Toca reproducir para escuchar.'))};
+  p.onicecandidate=e=>e.candidate&&ref.child('b').push(e.candidate.toJSON());
+  ref.child('offer').on('value',async o=>{
+    if(!o.val()||p.remoteDescription)return;
+    await p.setRemoteDescription(o.val());
+    await p.setLocalDescription(await p.createAnswer());
+    ref.child('answer').set(p.localDescription.toJSON());
+    ref.child('a').on('child_added',c=>p.addIceCandidate(c.val()).catch(()=>{}));
+  });
+  ref.set({ts:Date.now()});
+}
+function render(){
+  const on=role==='f'&&alerta&&alerta.active;$('alarm').hidden=!on;
+  if(!on){siren(false);if(joined)leave();return}
+  $('when').textContent='Activada: '+new Date(alerta.ts).toLocaleString();
+  $('map').hidden=alerta.lat==null;$('map').href=`https://www.google.com/maps?q=${alerta.lat},${alerta.lng}`;
+  siren(muted!==alerta.id);
+  if(!joined||joined.parent.key!==alerta.id)join();
+}
+$('arm').onclick=()=>{ctx=ctx||new AudioContext();ctx.resume();$('arm').textContent='En guardia';render()};
+$('mute').onclick=()=>{muted=alerta.id;siren(false);$('au').play().catch(()=>{})};
+$('retry').onclick=join;
+
+setRole(fromLink&&!role?'f':role);
+try{
+  if(firebaseConfig.databaseURL==='PEGA')throw 0;
+  firebase.initializeApp(firebaseConfig);db=firebase.database();base=db.ref('familias/'+code);
+  db.ref('.info/connected').on('value',s=>$('net').textContent=s.val()?'Conectado':'SIN CONEXIÓN');
+  base.child('alert').on('value',s=>{alerta=s.val();render()},()=>say('Firebase rechazó el acceso: revisa las reglas.'));
+  if(session&&role==='s'){$('stop').hidden=false;live()}
+}catch(e){$('net').textContent='Falta configurar Firebase'}
+</script></body></html>
